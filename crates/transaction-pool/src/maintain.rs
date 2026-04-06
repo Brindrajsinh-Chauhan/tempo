@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardforks, spec::TEMPO_T1_BASE_FEE};
+use tempo_chainspec::TempoChainSpec;
 use tempo_contracts::precompiles::{IAccountKeychain, IFeeManager, ITIP20, ITIP403Registry};
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP403_REGISTRY_ADDRESS,
@@ -211,9 +211,8 @@ impl TempoPoolUpdates {
 ///
 /// Tracks AA transaction expiry (`valid_before` timestamps) for eviction.
 ///
-/// Note: Stale entries (transactions no longer in the pool) are cleaned up lazily
-/// when we check `pool.contains()` before eviction. This avoids the overhead of
-/// subscribing to all transaction lifecycle events.
+/// Every removal path must clear these indexes so `valid_before` and key-expiry
+/// bookkeeping never outlives the transaction in the pool.
 #[derive(Default)]
 struct TempoPoolState {
     /// Maps `valid_before` timestamp to transaction hashes that expire at that time.
@@ -224,10 +223,6 @@ struct TempoPoolState {
     paused_pool: PausedFeeTokenPool,
     /// Tracks pending transaction staleness for DoS mitigation.
     pending_staleness: PendingStalenessTracker,
-    /// Tracks whether the T1 transition cleanup has been performed.
-    /// This is a one-time operation that removes transactions with max_fee_per_gas < T1 base fee.
-    /// Will be removed after T1 is activated on mainnet.
-    t1_transition_cleanup_done: bool,
     /// Tracks keychain key expiry timestamps for eviction.
     key_expiry: KeyExpiryTracker,
 }
@@ -245,7 +240,7 @@ impl TempoPoolState {
     }
 
     /// Removes expiry and key-expiry tracking for a single transaction.
-    fn untrack_expiry(&mut self, hash: &TxHash) {
+    fn untrack_transaction(&mut self, hash: &TxHash) {
         if let Some(valid_before) = self.tx_to_expiry.remove(hash)
             && let Entry::Occupied(mut entry) = self.expiry_map.entry(valid_before)
         {
@@ -290,6 +285,22 @@ impl TempoPoolState {
         self.key_expiry
             .track(subject.account, subject.key_id, expiry, *tx.hash());
     }
+}
+
+/// Removes transactions from the pool and clears all maintenance indexes for the
+/// provided hashes.
+///
+/// We clear tracker state first so hashes that already left the pool still get
+/// fully untracked from the auxiliary eviction indexes.
+fn evict_transactions<Pool>(pool: &Pool, state: &mut TempoPoolState, hashes: Vec<TxHash>) -> usize
+where
+    Pool: TransactionPool,
+{
+    for hash in &hashes {
+        state.untrack_transaction(hash);
+    }
+
+    pool.remove_transactions(hashes).len()
 }
 
 /// Default interval for pending transaction staleness checks (30 minutes).
@@ -573,26 +584,6 @@ where
                 let bundle_state = tip.execution_outcome().state().state();
                 let tip_timestamp = tip.tip().header().timestamp();
 
-                // T1 transition: one-time cleanup of underpriced transactions.
-                // When T1 activates, transactions with max_fee_per_gas < 20 billion attodollars become
-                // never-includable and should be evicted. This check runs once per node lifetime.
-                // TODO: Remove this after T1 is activated on mainnet.
-                if !state.t1_transition_cleanup_done {
-                    let chain_spec = pool.client().chain_spec();
-                    if chain_spec.is_t1_active_at_timestamp(tip_timestamp) {
-                        let evicted = evict_underpriced_transactions_for_t1(&pool);
-                        if evicted > 0 {
-                            debug!(
-                                target: "txpool",
-                                count = evicted,
-                                tip_timestamp,
-                                "T1 transition: evicted underpriced transactions (max_fee_per_gas < 20 billion attodollars)"
-                            );
-                        }
-                        state.t1_transition_cleanup_done = true;
-                    }
-                }
-
                 // 1. Collect all block-level invalidation events
                 let mut updates = TempoPoolUpdates::from_chain(tip);
 
@@ -600,7 +591,7 @@ where
                 tip.blocks_iter()
                     .flat_map(|block| block.body().transactions())
                     .for_each(|tx| {
-                    state.untrack_expiry(tx.tx_hash())
+                    state.untrack_transaction(tx.tx_hash())
                 });
 
                 // Evict transactions slightly before they expire to prevent
@@ -608,17 +599,14 @@ where
                 let max_expiry = tip_timestamp.saturating_add(EVICTION_BUFFER_SECS);
 
                 // Add expired transactions (from local tracking state)
-                let expired = state.drain_expired(max_expiry);
-                updates.expired_txs = expired.into_iter().filter(|h| pool.contains(h)).collect();
+                updates.expired_txs = state.drain_expired(max_expiry);
 
                 // Add transactions using expired keychain keys
                 let key_expired = state.key_expiry.drain_expired(max_expiry);
-                let key_expired: Vec<TxHash> =
-                    key_expired.into_iter().filter(|h| pool.contains(h)).collect();
 
                 // 2. Evict expired AA transactions (valid_before expiry)
                 let expired_start = Instant::now();
-                let expired_count = updates.expired_txs.len();
+                let expired_count = evict_transactions(&pool, &mut state, std::mem::take(&mut updates.expired_txs));
                 if expired_count > 0 {
                     debug!(
                         target: "txpool",
@@ -626,12 +614,11 @@ where
                         tip_timestamp,
                         "Evicting expired AA transactions (valid_before)"
                     );
-                    pool.remove_transactions(updates.expired_txs.clone());
                     metrics.expired_transactions_evicted.increment(expired_count as u64);
                 }
 
                 // 2b. Evict transactions using expired keychain keys
-                let key_expired_count = key_expired.len();
+                let key_expired_count = evict_transactions(&pool, &mut state, key_expired);
                 if key_expired_count > 0 {
                     debug!(
                         target: "txpool",
@@ -639,7 +626,6 @@ where
                         tip_timestamp,
                         "Evicting transactions with expired keychain keys"
                     );
-                    pool.remove_transactions(key_expired);
                     metrics.expired_transactions_evicted.increment(key_expired_count as u64);
                 }
                 metrics.expired_eviction_duration_seconds.record(expired_start.elapsed());
@@ -683,7 +669,7 @@ where
                         if count > 0 {
                             // Clean up expiry tracking for paused txs
                             for tx in &removed_txs {
-                                state.untrack_expiry(tx.hash());
+                                state.untrack_transaction(tx.hash());
                             }
 
                             let entries: Vec<_> = removed_txs
@@ -822,7 +808,7 @@ where
                     );
                     let evicted = pool.evict_invalidated_transactions(&updates);
                     for hash in &evicted {
-                        state.untrack_expiry(hash);
+                        state.untrack_transaction(hash);
                     }
                     metrics.transactions_invalidated.increment(evicted.len() as u64);
                     metrics
@@ -848,7 +834,7 @@ where
                         );
                         // Clean up expiry tracking for stale txs to prevent orphaned entries
                         for hash in &stale_to_evict {
-                            state.untrack_expiry(hash);
+                            state.untrack_transaction(hash);
                         }
                         pool.remove_transactions(stale_to_evict);
                     }
@@ -859,37 +845,6 @@ where
             }
         }
     }
-}
-
-/// Removes transactions with max_fee_per_gas below the T1 base fee from the pool.
-///
-/// This is a one-time cleanup performed when the T0 → T1 hardfork transition is detected.
-/// After T1 activation, transactions with max_fee_per_gas < 20 billion attodollars are never includable
-/// and should be evicted from the pool.
-///
-/// # Note
-/// This function is temporary and will be removed after T1 is activated on mainnet.
-fn evict_underpriced_transactions_for_t1<Pool>(pool: &Pool) -> usize
-where
-    Pool: TransactionPool,
-{
-    let all_txs = pool.all_transactions();
-    let t1_base_fee = TEMPO_T1_BASE_FEE as u128;
-
-    let underpriced_hashes: Vec<TxHash> = all_txs
-        .pending
-        .iter()
-        .chain(all_txs.queued.iter())
-        .filter(|tx| tx.max_fee_per_gas() < t1_base_fee)
-        .map(|tx| *tx.hash())
-        .collect();
-
-    let count = underpriced_hashes.len();
-    if count > 0 {
-        pool.remove_transactions(underpriced_hashes);
-    }
-
-    count
 }
 
 /// Handles a reorg event by identifying orphaned AA 2D transactions from the old chain
@@ -1047,17 +1002,59 @@ mod tests {
         state.tx_to_expiry.insert(hash_b, 1000);
 
         // Mine hash_a and an unknown hash
-        state.untrack_expiry(&hash_a);
-        state.untrack_expiry(&hash_unknown);
+        state.untrack_transaction(&hash_a);
+        state.untrack_transaction(&hash_unknown);
 
         // hash_a removed from both maps
         assert!(!state.tx_to_expiry.contains_key(&hash_a));
         assert_eq!(state.expiry_map[&1000], vec![hash_b]);
 
         // Mine hash_b should remove the expiry_map entry entirely
-        state.untrack_expiry(&hash_b);
+        state.untrack_transaction(&hash_b);
         assert!(!state.tx_to_expiry.contains_key(&hash_b));
         assert!(!state.expiry_map.contains_key(&1000));
+    }
+
+    #[test]
+    fn drained_valid_before_tx_can_still_clear_key_expiry_tracking() {
+        let mut state = TempoPoolState::default();
+        let hash = TxHash::random();
+        let account = Address::random();
+        let key_id = Address::random();
+
+        state.expiry_map.entry(1000).or_default().push(hash);
+        state.tx_to_expiry.insert(hash, 1000);
+        state.key_expiry.track(account, key_id, 2000, hash);
+
+        assert_eq!(state.drain_expired(1000), vec![hash]);
+        state.untrack_transaction(&hash);
+
+        assert!(state.tx_to_expiry.is_empty());
+        assert!(state.expiry_map.is_empty());
+        assert!(state.key_expiry.expiry_map.is_empty());
+        assert!(state.key_expiry.key_to_txs.is_empty());
+        assert!(state.key_expiry.tx_to_key.is_empty());
+    }
+
+    #[test]
+    fn drained_key_expiry_tx_can_still_clear_valid_before_tracking() {
+        let mut state = TempoPoolState::default();
+        let hash = TxHash::random();
+        let account = Address::random();
+        let key_id = Address::random();
+
+        state.expiry_map.entry(2000).or_default().push(hash);
+        state.tx_to_expiry.insert(hash, 2000);
+        state.key_expiry.track(account, key_id, 1000, hash);
+
+        assert_eq!(state.key_expiry.drain_expired(1000), vec![hash]);
+        state.untrack_transaction(&hash);
+
+        assert!(state.tx_to_expiry.is_empty());
+        assert!(state.expiry_map.is_empty());
+        assert!(state.key_expiry.expiry_map.is_empty());
+        assert!(state.key_expiry.key_to_txs.is_empty());
+        assert!(state.key_expiry.tx_to_key.is_empty());
     }
 
     mod key_expiry_tracker_tests {
