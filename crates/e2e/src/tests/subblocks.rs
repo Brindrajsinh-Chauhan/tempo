@@ -99,10 +99,7 @@ fn subblocks_are_included_1_node() {
             });
 
             // Assert that the block only contains system txs plus any included subblock txs.
-            assert_eq!(
-                block_txs.len(),
-                SYSTEM_TX_COUNT + included_count
-            );
+            assert_eq!(block_txs.len(), SYSTEM_TX_COUNT + included_count);
 
             // Assert that all transactions were successful
             for receipt in receipts {
