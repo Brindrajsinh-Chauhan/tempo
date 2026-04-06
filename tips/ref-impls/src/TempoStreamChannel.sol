@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import { ISignatureVerifier } from "./interfaces/ISignatureVerifier.sol";
 import { ITIP20 } from "./interfaces/ITIP20.sol";
 import { ITempoStreamChannel } from "./interfaces/ITempoStreamChannel.sol";
 
@@ -9,6 +10,8 @@ import { ITempoStreamChannel } from "./interfaces/ITempoStreamChannel.sol";
 contract TempoStreamChannel is ITempoStreamChannel {
 
     address public constant MPP_CHANNEL_PRECOMPILE = 0x4d50500000000000000000000000000000000000;
+    address public constant SIGNATURE_VERIFIER_PRECOMPILE =
+        0x5165300000000000000000000000000000000000;
 
     bytes32 public constant VOUCHER_TYPEHASH =
         keccak256("Voucher(bytes32 channelId,uint128 cumulativeAmount)");
@@ -280,11 +283,20 @@ contract TempoStreamChannel is ITempoStreamChannel {
     {
         bytes32 structHash = keccak256(abi.encode(VOUCHER_TYPEHASH, channelId, cumulativeAmount));
         bytes32 digest = _hashTypedData(structHash);
-        address signer = _recoverSigner(digest, signature);
         address expectedSigner =
             channel.authorizedSigner != address(0) ? channel.authorizedSigner : channel.payer;
 
-        if (signer != expectedSigner) revert InvalidSignature();
+        bool isValid;
+        try ISignatureVerifier(SIGNATURE_VERIFIER_PRECOMPILE)
+            .verify(expectedSigner, digest, signature) returns (
+            bool valid
+        ) {
+            isValid = valid;
+        } catch {
+            revert InvalidSignature();
+        }
+
+        if (!isValid) revert InvalidSignature();
     }
 
     function _domainSeparator() internal view returns (bytes32) {
@@ -301,32 +313,6 @@ contract TempoStreamChannel is ITempoStreamChannel {
 
     function _hashTypedData(bytes32 structHash) internal view returns (bytes32) {
         return keccak256(abi.encodePacked("\x19\x01", _domainSeparator(), structHash));
-    }
-
-    function _recoverSigner(
-        bytes32 digest,
-        bytes calldata signature
-    )
-        internal
-        pure
-        returns (address signer)
-    {
-        if (signature.length != 65) return address(0);
-
-        bytes32 r;
-        bytes32 s;
-        uint8 v;
-
-        assembly {
-            r := calldataload(signature.offset)
-            s := calldataload(add(signature.offset, 32))
-            v := byte(0, calldataload(add(signature.offset, 64)))
-        }
-
-        if (v < 27) v += 27;
-        if (v != 27 && v != 28) return address(0);
-
-        signer = ecrecover(digest, v, r, s);
     }
 
 }

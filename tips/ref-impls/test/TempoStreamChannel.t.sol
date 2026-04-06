@@ -6,6 +6,60 @@ import { TempoStreamChannel } from "../src/TempoStreamChannel.sol";
 import { ITempoStreamChannel } from "../src/interfaces/ITempoStreamChannel.sol";
 import { BaseTest } from "./BaseTest.t.sol";
 
+contract MockSignatureVerifier {
+
+    error InvalidFormat();
+    error InvalidSignature();
+
+    function recover(bytes32 hash, bytes calldata signature)
+        external
+        pure
+        returns (address signer)
+    {
+        return _recover(hash, signature);
+    }
+
+    function verify(
+        address signer,
+        bytes32 hash,
+        bytes calldata signature
+    )
+        external
+        pure
+        returns (bool)
+    {
+        return _recover(hash, signature) == signer;
+    }
+
+    function _recover(
+        bytes32 hash,
+        bytes calldata signature
+    )
+        internal
+        pure
+        returns (address signer)
+    {
+        if (signature.length != 65) revert InvalidSignature();
+
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+
+        assembly {
+            r := calldataload(signature.offset)
+            s := calldataload(add(signature.offset, 32))
+            v := byte(0, calldataload(add(signature.offset, 64)))
+        }
+
+        if (v < 27) v += 27;
+        if (v != 27 && v != 28) revert InvalidSignature();
+
+        signer = ecrecover(hash, v, r, s);
+        if (signer == address(0)) revert InvalidSignature();
+    }
+
+}
+
 contract TempoStreamChannelTest is BaseTest {
 
     TempoStreamChannel public channel;
@@ -22,6 +76,8 @@ contract TempoStreamChannelTest is BaseTest {
         super.setUp();
 
         channel = new TempoStreamChannel();
+        MockSignatureVerifier verifier = new MockSignatureVerifier();
+        vm.etch(channel.SIGNATURE_VERIFIER_PRECOMPILE(), address(verifier).code);
         token = TIP20(
             factory.createToken("Stream Token", "STR", "USD", pathUSD, admin, bytes32("stream"))
         );
