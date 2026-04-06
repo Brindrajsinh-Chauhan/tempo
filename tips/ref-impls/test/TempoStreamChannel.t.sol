@@ -235,14 +235,12 @@ contract TempoStreamChannelTest is BaseTest {
         assertEq(ch.expiresAt, nextExpiry);
     }
 
-    function test_topUp_allowsShrinkingExpiryIfStillFuture() public {
+    function test_topUp_revert_nonIncreasingExpiry() public {
         bytes32 channelId = _openChannel();
-        uint64 shorterExpiry = uint64(block.timestamp + 1 hours);
 
         vm.prank(payer);
-        channel.topUp(channelId, 0, shorterExpiry);
-
-        assertEq(channel.getChannel(channelId).expiresAt, shorterExpiry);
+        vm.expectRevert(ITempoStreamChannel.InvalidExpiry.selector);
+        channel.topUp(channelId, 0, _defaultExpiry());
     }
 
     function test_topUp_cancelsCloseRequest() public {
@@ -289,6 +287,21 @@ contract TempoStreamChannelTest is BaseTest {
 
         assertEq(token.balanceOf(payee), payeeBalanceBefore + 200_000);
         assertEq(channel.getChannel(channelId).settled, 500_000);
+    }
+
+    function test_close_allowsVoucherAmountAboveDepositWhenCaptureWithinDeposit() public {
+        bytes32 channelId = _openChannel();
+        bytes memory sig = _signVoucher(channelId, DEPOSIT + 250_000);
+
+        uint256 payeeBalanceBefore = token.balanceOf(payee);
+
+        vm.prank(payee);
+        channel.close(channelId, DEPOSIT + 250_000, DEPOSIT, sig);
+
+        TempoStreamChannel.Channel memory ch = channel.getChannel(channelId);
+        assertTrue(ch.finalized);
+        assertEq(ch.settled, DEPOSIT);
+        assertEq(token.balanceOf(payee), payeeBalanceBefore + DEPOSIT);
     }
 
     function test_close_revert_invalidCaptureAmount() public {

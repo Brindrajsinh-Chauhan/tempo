@@ -102,7 +102,10 @@ contract TempoStreamChannel is ITempoStreamChannel {
         if (channel.finalized) revert ChannelFinalized();
 
         if (additionalDeposit > type(uint128).max - channel.deposit) revert DepositOverflow();
-        if (newExpiresAt != 0 && newExpiresAt <= block.timestamp) revert InvalidExpiry();
+        if (newExpiresAt != 0) {
+            if (newExpiresAt <= block.timestamp) revert InvalidExpiry();
+            if (newExpiresAt <= channel.expiresAt) revert InvalidExpiry();
+        }
 
         if (additionalDeposit > 0) {
             channel.deposit += uint128(additionalDeposit);
@@ -167,7 +170,7 @@ contract TempoStreamChannel is ITempoStreamChannel {
         if (captureAmount < previousSettled || captureAmount > cumulativeAmount) {
             revert CaptureAmountInvalid();
         }
-        if (cumulativeAmount > channel.deposit) revert AmountExceedsDeposit();
+        if (captureAmount > channel.deposit) revert AmountExceedsDeposit();
 
         if (captureAmount > previousSettled) {
             if (_isExpired(channel)) revert ChannelExpiredError();
