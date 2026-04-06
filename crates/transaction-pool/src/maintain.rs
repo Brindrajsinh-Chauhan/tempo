@@ -240,7 +240,7 @@ impl TempoPoolState {
     }
 
     /// Removes expiry and key-expiry tracking for a single transaction.
-    fn untrack_transaction(&mut self, hash: &TxHash) {
+    fn untrack_expiry(&mut self, hash: &TxHash) {
         if let Some(valid_before) = self.tx_to_expiry.remove(hash)
             && let Entry::Occupied(mut entry) = self.expiry_map.entry(valid_before)
         {
@@ -297,7 +297,7 @@ where
     Pool: TransactionPool,
 {
     for hash in &hashes {
-        state.untrack_transaction(hash);
+        state.untrack_expiry(hash);
     }
 
     pool.remove_transactions(hashes).len()
@@ -591,7 +591,7 @@ where
                 tip.blocks_iter()
                     .flat_map(|block| block.body().transactions())
                     .for_each(|tx| {
-                    state.untrack_transaction(tx.tx_hash())
+                    state.untrack_expiry(tx.tx_hash())
                 });
 
                 // Evict transactions slightly before they expire to prevent
@@ -669,7 +669,7 @@ where
                         if count > 0 {
                             // Clean up expiry tracking for paused txs
                             for tx in &removed_txs {
-                                state.untrack_transaction(tx.hash());
+                                state.untrack_expiry(tx.hash());
                             }
 
                             let entries: Vec<_> = removed_txs
@@ -808,7 +808,7 @@ where
                     );
                     let evicted = pool.evict_invalidated_transactions(&updates);
                     for hash in &evicted {
-                        state.untrack_transaction(hash);
+                        state.untrack_expiry(hash);
                     }
                     metrics.transactions_invalidated.increment(evicted.len() as u64);
                     metrics
@@ -834,7 +834,7 @@ where
                         );
                         // Clean up expiry tracking for stale txs to prevent orphaned entries
                         for hash in &stale_to_evict {
-                            state.untrack_transaction(hash);
+                            state.untrack_expiry(hash);
                         }
                         pool.remove_transactions(stale_to_evict);
                     }
@@ -1002,15 +1002,15 @@ mod tests {
         state.tx_to_expiry.insert(hash_b, 1000);
 
         // Mine hash_a and an unknown hash
-        state.untrack_transaction(&hash_a);
-        state.untrack_transaction(&hash_unknown);
+        state.untrack_expiry(&hash_a);
+        state.untrack_expiry(&hash_unknown);
 
         // hash_a removed from both maps
         assert!(!state.tx_to_expiry.contains_key(&hash_a));
         assert_eq!(state.expiry_map[&1000], vec![hash_b]);
 
         // Mine hash_b should remove the expiry_map entry entirely
-        state.untrack_transaction(&hash_b);
+        state.untrack_expiry(&hash_b);
         assert!(!state.tx_to_expiry.contains_key(&hash_b));
         assert!(!state.expiry_map.contains_key(&1000));
     }
@@ -1027,7 +1027,7 @@ mod tests {
         state.key_expiry.track(account, key_id, 2000, hash);
 
         assert_eq!(state.drain_expired(1000), vec![hash]);
-        state.untrack_transaction(&hash);
+        state.untrack_expiry(&hash);
 
         assert!(state.tx_to_expiry.is_empty());
         assert!(state.expiry_map.is_empty());
@@ -1048,7 +1048,7 @@ mod tests {
         state.key_expiry.track(account, key_id, 1000, hash);
 
         assert_eq!(state.key_expiry.drain_expired(1000), vec![hash]);
-        state.untrack_transaction(&hash);
+        state.untrack_expiry(&hash);
 
         assert!(state.tx_to_expiry.is_empty());
         assert!(state.expiry_map.is_empty());
