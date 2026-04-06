@@ -213,3 +213,57 @@ impl Sealable for TempoHeader {
         keccak256(alloy_rlp::encode(self))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::Header;
+    use alloy_primitives::b256;
+
+    /// Presto block 1 — a real mainnet header without consensus context (T3 not active).
+    fn presto_block_1() -> TempoHeader {
+        TempoHeader {
+            general_gas_limit: 0xd693a40,
+            shared_gas_limit: 0x2faf080,
+            timestamp_millis_part: 0x2c5,
+            consensus_context: None,
+            inner: Header {
+                parent_hash: b256!("49d7ec7085e77bf5a403d0fcb4cfc42a4084a89dfff60477579c5e09c9e03c54"),
+                ommers_hash: b256!("1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"),
+                state_root: b256!("83408974323f63ab969b23f0fe1dba30d7ee5dc5c524a975bae38187eaa2c7f6"),
+                transactions_root: b256!("6cbfac2d2b694b71b37538fe5bcc8450fc4bdab1c3c2119a450e333a724d1b44"),
+                receipts_root: b256!("b64408da6b8fe39ab764af88ece1e8cca1c35fd988db57806e99138c629365a0"),
+                withdrawals_root: Some(b256!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")),
+                parent_beacon_block_root: Some(B256::ZERO),
+                requests_hash: Some(b256!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")),
+                number: 1,
+                gas_limit: 0x1dcd6500,
+                gas_used: 0,
+                timestamp: 0x696aa4c7,
+                base_fee_per_gas: Some(0x2540be400),
+                blob_gas_used: Some(0),
+                excess_blob_gas: Some(0),
+                beneficiary: Address::ZERO,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn presto_block_1_hash_backwards_compat() {
+        let header = presto_block_1();
+        let hash = header.hash_slow();
+
+        // Presto block 1 on-chain hash. If this changes, RLP encoding has broken.
+        let expected = "0x76e86f9739fbe17669b01b24e976ac214742c4b1bbc6ae0c083a87e43a5e9b0f";
+        assert_eq!(format!("{hash:#x}"), expected);
+    }
+
+    #[test]
+    fn presto_block_1_rlp_roundtrip() {
+        let header = presto_block_1();
+        let encoded = alloy_rlp::encode(&header);
+        let decoded = TempoHeader::decode(&mut encoded.as_slice()).unwrap();
+        assert_eq!(header, decoded);
+    }
+}
