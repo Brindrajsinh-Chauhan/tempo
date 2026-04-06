@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use alloy::consensus::BlockHeader as _;
+use alloy::consensus::BlockHeader;
 use commonware_macros::test_traced;
 use commonware_runtime::{
     Clock as _, Metrics as _, Runner as _,
@@ -31,12 +31,7 @@ fn context_appears_after_t3_activation() {
     let executor = Runner::from(cfg);
 
     executor.start(|mut context| async move {
-        // HACK: Sleep 1 second to ensure the deterministic runtime returns
-        // .current().epoch_millis() > 1000.
-        context.sleep(Duration::from_secs(1)).await;
-
         let (mut nodes, _execution_runtime) = setup_validators(&mut context, setup).await;
-
         join_all(nodes.iter_mut().map(|node| node.start(&context))).await;
 
         let uid = nodes[0].uid();
@@ -62,29 +57,21 @@ fn context_appears_after_t3_activation() {
             context.sleep(Duration::from_secs(1)).await;
         }
 
+        // Ensure we've transitioned at the latest height
+        let latest = provider.block_by_number(10).ok().flatten().unwrap();
+        assert!(latest.timestamp() > t3_time);
+
         // Genesis block should not have a consensus context (T3 not active at genesis).
         let genesis = provider.block_by_number(0).ok().flatten().unwrap();
-        assert!(
-            genesis.header.consensus_context.is_none(),
-            "genesis block must not have a consensus context before T3"
-        );
+        assert!(genesis.header.consensus_context.is_none());
 
-        let mut activated_height: u64 = 0;
-
-        // Walk produced blocks and verify the context boundary.
         for height in 1..=10 {
             let block = provider.block_by_number(height).ok().flatten().unwrap();
             if block.header.timestamp() < t3_time {
                 assert!(block.header.consensus_context.is_none());
             } else {
-                if activated_height == 0 {
-                    activated_height = block.header.number();
-                }
-
                 assert!(block.header.consensus_context.is_some());
             }
         }
-
-        assert!(activated_height > 0);
     });
 }
